@@ -1,0 +1,364 @@
+#!/bin/sh
+# ubuntu-to-alpine managed v1
+set -f
+app=ubuntu-to-alpine
+self=/usr/local/bin/$app
+links="apt apt-get apt-cache apt-mark aptitude dpkg dpkg-query add-apt-repository apt-key ufw systemctl service useradd deluser addgroup delgroup update-alternatives lsb_release update-grub update-grub2 update-rc.d invoke-rc.d netplan"
+log() { printf '[%s] %s\n' "$app" "$*" >&2; }
+die() { log "$*"; exit 2; }
+
+setup() {
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    [ "$(id -u)" = 0 ] || die "root 권한 필요"
+    [ -f /etc/alpine-release ] || die "Alpine에서만 설치/제거 가능"
+    umask 022
+    if [ -e "$self" ] || [ -L "$self" ]; then
+        [ ! -L "$self" ] && [ -f "$self" ] &&
+            grep -qx '# ubuntu-to-alpine managed v1' "$self" || die "$self 보호됨"
+    fi
+    if [ "$1" = --install ]; then
+        mkdir -p /usr/local/bin || exit 1
+        if [ ! -e "$self" ]; then
+            tmp=$(mktemp "$self.XXXXXX") || exit 1
+            trap 'rm -f "$tmp"' EXIT
+            cat "$0" >"$tmp" && chmod 755 "$tmp" && ln "$tmp" "$self" || exit 1
+        else
+            cmp -s "$0" "$self" || die "이전 버전을 먼저 제거하세요"
+        fi
+    fi
+    for name in $links; do
+        p=/usr/bin/$name
+        if [ "$(readlink "$p")" = "$self" ]; then
+            if [ "$1" = --uninstall ]; then rm "$p" || exit 1; fi
+        elif [ "$1" = --install ]; then
+            if [ -L "$p" ] || [ -e "$p" ] || command -v "$name" >/dev/null; then
+                log "기존 명령 유지: $name"
+            else
+                ln -s "$self" "$p" || exit 1
+            fi
+        fi
+    done
+    if [ "$1" = --uninstall ]; then rm -f "$self" || exit 1; fi
+    log "$1 완료"
+}
+
+# 이미 분리된 인자는 셸 코드로 재해석되지 않게 인용한다.
+quote() {
+    case $1 in
+        ''|*[!a-zA-Z0-9_./,:=+@%-]*)
+            val=$1
+            q="'"
+            while case $val in *"'"*) true;; *) false;; esac; do
+                q="$q${val%%"$sq"*}'\\''"
+                val=${val#*"$sq"}
+            done
+            q="$q$val'" ;;
+        *) q=$1 ;;
+    esac
+}
+
+pairs='build-essential:build-base mysql-client:mariadb-client redis-server:redis
+python3-venv:py3-virtualenv python3-pip:py3-pip pkg-config:pkgconf golang-go:go
+dnsutils:bind-tools iputils-ping:iputils netcat:netcat-openbsd netcat-openbsd:netcat-openbsd
+locales:musl-locales ntp:chrony nfs-common:nfs-utils docker.io:docker
+libssl-dev:openssl-dev libcurl4-openssl-dev:curl-dev libsqlite3-dev:sqlite-dev
+libreadline-dev:readline-dev libbz2-dev:bzip2-dev liblzma-dev:xz-dev
+libjpeg-dev:libjpeg-turbo-dev libpq-dev:postgresql-dev libpcre3-dev:pcre-dev
+zlib1g-dev:zlib-dev zlib1g:zlib xz-utils:xz telnet:busybox-extras fd-find:fd vim-tiny:vim'
+services='ssh:sshd cron:crond mysql:mariadb redis-server:redis'
+map() {
+    mapped=$1
+    for pair in $2; do
+        key=${pair%:*}
+        case $1 in
+            "$key") mapped=${pair#*:}; return ;;
+            "\"$key\"") mapped="\"${pair#*:}\""; return ;;
+            "'$key'") mapped="'${pair#*:}'"; return ;;
+        esac
+    done
+    case $1 in *-dev|*-dev\"|*-dev\') log "$1 매핑 없음, 원래 이름 사용";; esac
+}
+
+# 안내도 하나의 명령으로 만들어 && 및 || 조건을 지킨다.
+notice() { cmd="sh -c 'echo \"$1\" >&2; exit 1'"; }
+fw='Alpine community에서 apk add ufw 후 /usr/sbin/ufw 사용 또는 iptables/awall 검토'
+convert() {
+    tool=$1
+    shift
+    op=${1-}
+    cmd=
+    case $tool in
+        sudo)
+            pre=sudo
+            while [ "$#" -gt 0 ]; do
+                case $1 in
+                    -u|-g|-h|-p|-C|-T|-R|-D) [ "$#" -ge 2 ] || die "sudo 인자 필요"
+                        pre="$pre $1 $2"; shift 2 ;;
+                    --) pre="$pre --"; shift; break ;;
+                    -*) pre="$pre $1"; shift ;;
+                    *) break ;;
+                esac
+            done
+            [ "$#" -gt 0 ] && [ "$1" != sudo ] || die "sudo 명령 확인"
+            convert "$@"
+            cmd="$pre $cmd"; return ;;
+        apt|apt-get|apt-cache|aptitude|dpkg|dpkg-query)
+            while [ "${1-}" = -y ] || [ "${1-}" = --yes ]; do shift; done
+            op=${1-}
+            [ "$#" -gt 0 ] && shift
+            case $tool in
+                dpkg*)
+                    case $op in
+                        -i|--install) notice "Alpine에서는 .deb 직접 설치 불가. apk add 패키지명을 사용하세요"; return ;;
+                        -l|--list|-W) cmd="apk info" ;;
+                        -L|--listfiles) cmd="apk info -L" ;;
+                    esac ;;
+                *)
+                    case $op in
+                        update|upgrade|search|policy) cmd="apk $op" ;;
+                        install) cmd="apk add" ;;
+                        remove|purge|autoremove) cmd="apk del" ;;
+                        show) cmd="apk info" ;;
+                        list) if [ "${1-}" = --installed ]; then cmd="apk info"; shift; fi ;;
+                        clean) cmd='rm -rf /var/cache/apk/*' ;;
+                    esac ;;
+            esac
+            [ -n "$cmd" ] || { notice "지원하지 않는 패키지 작업"; return; }
+            for arg do
+                case $arg in
+                    -y|--yes|--assume-yes) continue ;;
+                    -*) notice "지원하지 않는 패키지 옵션"; return ;;
+                esac
+                [ "$cmd" != 'rm -rf /var/cache/apk/*' ] || die "clean 인자 금지"
+                map "$arg" "$pairs"
+                cmd="$cmd $mapped"
+            done
+            return ;;
+        apt-mark) notice "apk info -vv 또는 /etc/apk/world 확인"; return ;;
+        apt-key|add-apt-repository) notice "APT 저장소와 키는 호환되지 않습니다. /etc/apk/repositories 확인"; return ;;
+        ufw) notice "$fw"; return ;;
+        systemctl|service|invoke-rc.d|update-rc.d)
+            if [ "$tool" = systemctl ]; then
+                case $op in
+                    daemon-reload) cmd=true; return ;;
+                    list-units) cmd=rc-status; return ;;
+                esac
+                svc=${2-}
+            else
+                svc=$op
+                op=${2-}
+            fi
+            [ "$#" = 2 ] || die "서비스 하나와 작업을 지정하세요"
+            map "${svc%.service}" "$services"
+            case $mapped in ufw|'"ufw"'|"'ufw'") notice "$fw"; return;; esac
+            case $op in
+                enable|defaults) cmd="rc-update add $mapped default" ;;
+                disable|remove) cmd="rc-update del $mapped" ;;
+                is-active) cmd="rc-service $mapped status" ;;
+                start|stop|restart|reload|status) cmd="rc-service $mapped $op" ;;
+                *) notice "지원하지 않는 OpenRC 작업" ;;
+            esac
+            return ;;
+        useradd)
+            cmd="busybox adduser -D"
+            home=-H
+            extra=
+            while [ "$#" -gt 1 ]; do
+                case $1 in
+                    -m) home= ;;
+                    -r) cmd="$cmd -S" ;;
+                    -s) cmd="$cmd -s $2"; shift ;;
+                    -G)
+                        groups=$2
+                        case $groups in ''|*[!a-zA-Z0-9_,-]*|-*|*,-*|*,,*|*,) die "그룹 이름 확인";; esac
+                        cmd="$cmd -G ${groups%%,*}"
+                        while [ "${groups#*,}" != "$groups" ]; do
+                            groups=${groups#*,}
+                            extra="$extra && busybox addgroup \"\$1\" ${groups%%,*}"
+                        done
+                        shift ;;
+                    *) die "useradd 옵션 확인" ;;
+                esac
+                shift
+            done
+            [ "$#" = 1 ] || die "사용자 이름 필요"
+            if [ -n "$home" ]; then cmd="$cmd $home"; fi
+            if [ -n "$extra" ]; then
+                quote "$cmd \"\$1\"$extra"
+                cmd="sh -c $q sh $1"
+            else
+                cmd="$cmd $1"
+            fi
+            return ;;
+        usermod)
+            [ "$#" = 3 ] && [ "$1" = -aG ] || die "usermod -aG USER GROUP"
+            cmd="busybox addgroup $2 $3"; return ;;
+        adduser|deluser|addgroup|delgroup) cmd="busybox $tool" ;;
+        lsb_release)
+            case $op in
+                -a|'') cmd="sh -c 'r=\$(cat /etc/alpine-release) || exit 1; printf \"Distributor ID: Alpine\\nDescription: Alpine Linux %s\\nRelease: %s\\nCodename: n/a\\n\" \"\$r\" \"\$r\"'" ;;
+                -d) cmd="sh -c 'printf \"Description: Alpine Linux \"; cat /etc/alpine-release'" ;;
+                -r) cmd="sh -c 'printf \"Release: \"; cat /etc/alpine-release'" ;;
+                -c) cmd="echo 'Codename: n/a'" ;;
+                *) notice "lsb_release -a, -d, -r, -c 지원" ;;
+            esac
+            return ;;
+        update-grub|update-grub2) notice "부트로더와 grub-mkconfig 설정을 직접 확인하세요"; return ;;
+        netplan) notice "/etc/network/interfaces 및 OpenRC networking 사용"; return ;;
+        update-alternatives)
+            cmd=
+            for bin in /usr/bin/update-alternatives /usr/sbin/update-alternatives /usr/local/bin/update-alternatives; do
+                if [ -x "$bin" ] && [ "$(readlink "$bin")" != "$self" ]; then cmd=$bin; break; fi
+            done
+            [ -n "$cmd" ] || { notice "update-alternatives 없음. 패키지별 설정 확인"; return; } ;;
+        *) cmd=$tool ;;
+    esac
+    for arg do cmd="$cmd $arg"; done
+}
+
+sq="'"
+take() {
+    ch=${src%"${src#?}"}
+    src=${src#?}
+}
+# 함수의 위치 인자로 바깥쪽 파서 상태를 보관한다.
+nested() {
+    scan inner
+    word="$1\$($out)"
+    mode=$2 out=$3 red=$4 pending=$5 level=$6
+}
+scan() {
+    level=$1
+    shift
+    out= word= mode= red= pending=
+    while :; do
+        if [ -n "$src" ]; then take; else ch=; fi
+        case $ch in
+            '') [ -z "$mode" ] || die "닫히지 않은 따옴표" ;;
+            *)
+                if [ "$mode" = "$sq" ]; then
+                    word=$word$ch
+                    if [ "$ch" = "$sq" ]; then mode=; fi
+                    continue
+                fi
+                case $ch in
+                    \\) [ -n "$src" ] || die "불완전한 escape"
+                        take; word="$word\\$ch"; continue ;;
+                    '"') if [ -n "$mode" ]; then mode=; else mode='"'; fi
+                        word=$word$ch; continue ;;
+                    '$') case $src in
+                            '('*)
+                                take
+                                nested "$word" "$mode" "$out" "$red" "$pending" "$level"
+                                continue ;;
+                            '{'*) die "중괄호 변수 확장 미지원" ;;
+                        esac ;;
+                    '`') die "명령 치환은 \$() 사용" ;;
+                esac
+                if [ -n "$mode" ]; then word=$word$ch; continue; fi
+                case $ch in
+                    "'") mode=$sq; word=$word$ch; continue ;;
+                    '('|'#') die "괄호 그룹과 주석 미지원" ;;
+                    '>'|'<')
+                        case $word in [0-9]) ch=$word$ch; word=;; esac ;;
+                    ' '|'	'|'&'|'|'|';'|')') ;;
+                    *) word=$word$ch; continue ;;
+                esac ;;
+        esac
+        if [ -n "$word" ]; then
+            if [ -n "$pending" ]; then
+                red="$red $pending$word"
+                pending=
+            else
+                set -- "$@" "$word"
+            fi
+            word=
+        fi
+        case $ch in ' '|'	') continue;; esac
+        [ -z "$pending" ] || die "리다이렉션 대상 필요"
+        case $ch in
+            *'>'|*'<')
+                pending=$ch
+                case ${ch#[0-9]}$src in
+                    ">>"*) take; pending="$pending>" ;;
+                    "<<"*) die "here document 미지원" ;;
+                    ?"&"*) take; pending="$pending&" ;;
+                esac
+                continue ;;
+        esac
+        if [ "$#" -gt 0 ]; then
+            convert "$@"
+            out="$out$cmd$red"
+        elif [ -n "$red" ] || [ -z "$out" ]; then
+            die "명령 필요"
+        fi
+        set --
+        red=
+        case $ch in
+            '') [ "$level" = outer ] || die "닫히지 않은 명령 치환"; return ;;
+            ')') [ "$level" = inner ] || die "예상 밖의 )"; return ;;
+            '&') case $src in '&'*) take; out="$out && ";; *) die "백그라운드 미지원";; esac ;;
+            '|') case $src in '|'*) take; out="$out || ";; *) out="$out | ";; esac ;;
+            ';') out="$out; " ;;
+        esac
+    done
+}
+
+run() {
+    if [ "$#" = 1 ]; then
+        original=$1
+        src=$1
+        case $src in *'
+'*) die "한 줄씩 입력하세요";; esac
+        scan outer
+    else
+        original=
+        for item do
+            quote "$item"
+            original="${original:+$original }$q"
+            shift
+            set -- "$@" "$q"
+        done
+        convert "$@"
+        out=$cmd
+    fi
+    /bin/sh -n -c "$out" || return 2
+    if [ "$dry" = yes ]; then printf '%s\n' "$out"; return; fi
+    log "$original -> $out"
+    if [ "$confirm" = yes ]; then
+        printf '실행할까요? [y/N] ' >&2
+        IFS= read -r reply || return 1
+        case $reply in y|Y|yes|YES) ;; *) return 1;; esac
+    fi
+    /bin/sh -c "$out"
+}
+
+dry=no confirm=no
+name=${0##*/}
+case " $links " in
+    *" $name "*) run "$name" "$@"; exit $? ;;
+esac
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        -n|--dry-run) dry=yes ;;
+        -c|--confirm) confirm=yes ;;
+        -v|--version) echo "$app 1.0.0"; exit ;;
+        -h|--help) echo "$app [-n|--dry-run] [-c|--confirm] [명령 ...]
+$app --install | --uninstall | -v | --version
+인자 없음: 대화형, 종료: exit 또는 quit"; exit ;;
+        --install|--uninstall) [ "$#" = 1 ] && [ "$dry$confirm" = nono ] || die "단독 옵션 필요"
+            setup "$1"; exit ;;
+        --) shift; break ;;
+        -*) die "알 수 없는 옵션: $1" ;;
+        *) break ;;
+    esac
+    shift
+done
+if [ "$#" -gt 0 ]; then run "$@"; exit $?; fi
+rc=0
+while printf 'alpine> ' >&2 && IFS= read -r line; do
+    case $line in exit|quit) break;; '') continue;; esac
+    (run "$line")
+    rc=$?
+done
+exit "$rc"
