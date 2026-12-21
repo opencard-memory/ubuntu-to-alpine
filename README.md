@@ -2,6 +2,9 @@
 
 Alpine Linux 3.20의 BusyBox /bin/sh에서 Ubuntu식 명령을 apk와 OpenRC 명령으로 바꿔 실행합니다. Bash와 Python은 필요 없습니다.
 
+> Used by [OpenCard Web Cloud](https://cloud.opencard.uk) — a free Nano Alpine Linux cloud container.
+> English introduction: see [English](#english) below.
+
 ## 설치와 제거
 
 ```sh
@@ -71,5 +74,85 @@ update-grub update-grub2 update-rc.d invoke-rc.d netplan
 - purge와 autoremove는 apk del로만 바뀝니다. 인자 없는 자동 정리나 설정 삭제는 보장하지 않습니다. clean은 캐시를 삭제합니다. 저장소에 따라 패키지가 없거나 기능이 다를 수 있습니다.
 - useradd는 암호를 설정하지 않습니다. -m이 없으면 -H로 홈 생성을 생략합니다. -G의 첫 그룹은 기본 그룹이며 추가 그룹 등록 실패 시 계정은 남습니다. 그룹은 미리 생성하세요.
 - usermod는 본체에서만 변환하며 이 도구의 순서는 USER GROUP입니다. 일반 Linux usermod의 GROUP USER 순서와 다릅니다.
+
+MIT © 2026 이지훈
+
+---
+
+## English
+
+`ubuntu-to-alpine` runs Ubuntu/Debian-style commands on Alpine Linux 3.20's BusyBox `/bin/sh` by translating them to `apk` and OpenRC commands. It needs no Bash and no Python.
+
+Used by [OpenCard Web Cloud](https://cloud.opencard.uk) — a free Nano Alpine Linux cloud container.
+
+### Install and remove
+
+```sh
+chmod +x ubuntu-to-alpine
+./ubuntu-to-alpine -n "apt update && apt install -y curl"
+sudo ./ubuntu-to-alpine --install
+apt list --installed
+sudo /usr/local/bin/ubuntu-to-alpine --uninstall
+```
+
+Without `sudo`, run the commands as root and drop `sudo`. You can also run the script directly without installing it. Package changes need root privileges.
+
+The script itself is installed at `/usr/local/bin/ubuntu-to-alpine`, and the command links below are installed in `/usr/bin`.
+
+```text
+apt apt-get apt-cache apt-mark aptitude dpkg dpkg-query
+add-apt-repository apt-key ufw systemctl service useradd
+deluser addgroup delgroup update-alternatives lsb_release
+update-grub update-grub2 update-rc.d invoke-rc.d netplan
+```
+
+Existing files and links, and commands already in the standard `PATH`, are skipped. Call the script directly for skipped names. Uninstall removes only the links that point at the script and removes the script itself when it carries the management marker. To switch to another version, remove the current one first.
+
+### Usage
+
+| Input | Behavior |
+| --- | --- |
+| `ubuntu-to-alpine apt install -y curl` | Shows the translation on stderr, then runs it |
+| `ubuntu-to-alpine -n 'apt update && apt install -y curl'` | Prints the translated command only to stdout |
+| `ubuntu-to-alpine -c apt upgrade` | Runs after approval with `y` or `yes` |
+| `ubuntu-to-alpine` | Reads commands one line at a time; `exit` or `quit` ends it |
+| `ubuntu-to-alpine -h`, `-v` | Help, version |
+
+When called through an installed link, options are passed to that command. Use the main script for previews and confirmation prompts.
+
+### What it translates
+
+| Ubuntu | Alpine |
+| --- | --- |
+| `apt`, `apt-get`, `aptitude` update / upgrade | `apk update` / `apk upgrade` |
+| install / remove / purge / autoremove | `apk add` / `del` / `del` / `del`, dropping `-y` |
+| search / show / list --installed | `apk search` / `info` / `info` |
+| `apt-cache policy` | `apk policy` |
+| `apt clean` | `rm -rf /var/cache/apk/*` |
+| `dpkg`, `dpkg-query` -l / -W / -L | `apk info` / `info` / `info -L` |
+| `systemctl start`, `stop`, `restart`, `reload`, `status` | `rc-service <service> <action>` |
+| `systemctl is-active` / `daemon-reload` / `list-units` | `rc-service <service> status` / `true` / `rc-status` |
+| `systemctl enable` / `disable` | `rc-update add <service> default` / `rc-update del <service>` |
+| `service`, `invoke-rc.d` | `rc-service <service> <action>` |
+| `update-rc.d <service> defaults`, enable / remove, disable | add to / remove from boot |
+| `useradd -m -r -s SHELL -G G1,G2 USER` | `busybox adduser -D -S -s SHELL -G G1 USER`, then add G2 |
+| `usermod -aG USER GROUP` | `busybox addgroup USER GROUP` |
+| `adduser`, `deluser`, `addgroup`, `delgroup` | BusyBox commands of the same name |
+| `lsb_release -a`, `-d`, `-r`, `-c` | Output based on `/etc/alpine-release`; codename `n/a` |
+
+Service names are rewritten: ssh→sshd, cron→crond, mysql→mariadb, redis-server→redis. OpenRC and the matching service script must be present.
+
+Package names are mapped as well: build-essential→build-base, python3-pip→py3-pip, libssl-dev→openssl-dev, and more. The full list lives in `pairs` inside the script. Unknown names are kept, and unknown `-dev` names get a warning.
+
+### Limitations and notes
+
+- Only run shell strings you trust. Unknown commands are still executed through `/bin/sh`. Wrap compound commands in single quotes so the outer shell does not run them first.
+- One-line `sudo`, `&&`, `||`, `;`, pipes, quotes, `$()`, and plain redirection are handled; whitespace and redirection positions are normalized. Full shell syntax, control flow, here-documents, backticks, comments, and complex options are not supported.
+- Separate arguments are treated literally. Exit codes follow shell rules; for pipes, the last command's code is used. Declining a confirmation returns 1, and a translation error returns 2.
+- `dpkg -i`, `apt-mark`, `apt-key`, `add-apt-repository`, the update-grub family, and netplan print guidance and return 1. `update-alternatives` is called only when the real command exists.
+- `ufw` and its service only print guidance. Consider enabling the community repository and running `apk add ufw`, and check the real ufw path or use iptables or awall.
+- `purge` and `autoremove` only become `apk del`; automatic cleanup without arguments and removal of configuration files are not guaranteed. `clean` removes the cache. Packages may be missing or behave differently depending on the repository.
+- `useradd` does not set a password. Without `-m`, `-H` skips home directory creation. The first group in `-G` becomes the primary group, and if adding extra groups fails the account is left in place. Create groups beforehand.
+- `usermod` is translated only in the main script, and this tool's order is `USER GROUP`, the reverse of standard Linux `usermod` (`GROUP USER`).
 
 MIT © 2026 이지훈
